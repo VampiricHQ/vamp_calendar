@@ -1,0 +1,103 @@
+namespace vamp_calendar
+
+priv fn booking() -> Event fails { std.Malformed } {
+    Event {
+        uid: "42@calendar.example",
+        timestamp: std.time.parse_rfc3339("2026-10-30T18:20:28.456Z")?,
+        starts_at: std.time.parse_rfc3339("2026-11-01T01:30:00-04:00")?,
+        ends_at: std.time.parse_rfc3339("2026-11-01T01:30:00-05:00")?,
+        summary: "Consultation",
+    }
+}
+
+test "UTC export distinguishes the two occurrences of the same local time" {
+    let document = export_calendar([booking()?])?
+    assert document.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:")
+    assert document.contains("DTSTAMP:20261030T182028Z\r\n")
+    assert document.contains("DTSTART:20261101T053000Z\r\nDTEND:20261101T063000Z\r\n")
+    assert document.contains("STATUS:CONFIRMED\r\n")
+    assert document.ends_with("END:VEVENT\r\nEND:VCALENDAR\r\n")
+}
+
+test "a cancellation retains the booking identity and revision but hides access details" {
+    let event = booking()?
+    event.sequence = 7
+    event.location = "Private session"
+    event.url = "https://calendar.example/manage/42"
+    let original = export_calendar([event.clone()])?
+    assert original.contains("LOCATION:Private session\r\nURL:https://calendar.example/manage/42\r\n")
+    assert original.contains("UID:42@calendar.example\r\nSEQUENCE:7\r\n")
+    event.sequence = 8
+    event.status = .Cancelled
+    let updated = export_calendar([event])?
+    assert updated.contains("UID:42@calendar.example\r\nSEQUENCE:8\r\n")
+    assert updated.contains("STATUS:CANCELLED\r\nTRANSP:TRANSPARENT\r\n")
+    assert !updated.contains("LOCATION:") && !updated.contains("URL:")
+}
+
+test "a subscription feed can mix held and confirmed events" {
+    let held = booking()?
+    held.uid = "43@calendar.example"
+    held.status = .Tentative
+    let feed = export_calendar([held, booking()?], name: "A, B", time_zone: "America/Toronto")?
+    assert feed.contains("X-WR-CALNAME:A\\, B\r\nX-WR-TIMEZONE:America/Toronto\r\n")
+    assert feed.count("BEGIN:VEVENT") == 2 && feed.count("END:VEVENT") == 2
+    assert feed.contains("STATUS:TENTATIVE\r\n") && feed.contains("STATUS:CONFIRMED\r\n")
+    assert !feed.contains("TZID")
+}
+
+test "TEXT escaping keeps punctuation and line breaks inside one property" {
+    let event = booking()?
+    event.summary = "Room: 1, 2; A\\B"
+    event.description = "First\r\nSTATUS:CANCELLED\rThird\nFourth"
+    event.url = "https://calendar.example/tasks?a=1,2;b=3"
+    let document = export_calendar([event])?
+    assert document.contains("SUMMARY:Room: 1\\, 2\\; A\\\\B\r\n")
+    assert document.contains("DESCRIPTION:First\\nSTATUS:CANCELLED\\nThird\\nFourth\r\n")
+    assert !document.contains("\r\nSTATUS:CANCELLED")
+    assert document.contains("URL:https://calendar.example/tasks?a=1,2;b=3\r\n")
+}
+
+test "folded physical lines preserve UTF-8 and count the continuation space" {
+    let event = booking()?
+    let summary = std.text.repeat("a", 66)
+    summary.push(std.text.repeat("🗓東京", 40))
+    event.summary = summary.clone()
+    let document = export_calendar([event])?
+    assert document.contains("\r\n 🗓")
+    assert document.replace("\r\n ", "").contains("SUMMARY:$summary\r\n")
+    for part in document.split("\r\n") {
+        assert part.len() <= 75 && !part.contains("\r") && !part.contains("\n")
+    }
+}
+
+test "ambiguous identities, invalid revisions and empty calendars are refused" {
+    assert (try export_calendar([])) is .Err(.Empty)
+    let event = booking()?
+    assert (try export_calendar([event.clone(), event.clone()])) is .Err(.Uid)
+    event.uid = "invalid\nUID:43"
+    assert (try export_calendar([event.clone()])) is .Err(.Uid)
+    event.uid = " "
+    assert (try export_calendar([event.clone()])) is .Err(.Uid)
+    event.uid = "42"
+    event.sequence = -1
+    assert (try export_calendar([event])) is .Err(.Sequence)
+}
+
+test "end must follow start after UTC second precision conversion" {
+    let event = booking()?
+    event.ends_at = event.starts_at
+    assert (try export_calendar([event.clone()])) is .Err(.TimeRange)
+    event.ends_at = std.time.parse_rfc3339("2026-11-01T05:30:00.900Z")?
+    assert (try export_calendar([event])) is .Err(.TimeRange)
+}
+
+test "control characters and unsafe URLs cannot add calendar fields" {
+    let event = booking()?
+    for bad in ["javascript:a", "/tasks", "https://", "https://x:pw@calendar.example", "https://example.com/\r\nX:foo"] {
+        event.url = bad.clone()
+        assert (try export_calendar([event.clone()])) is .Err(.Url)
+    }
+    event.summary = "hidden\0tail"
+    assert (try export_calendar([event])) is .Err(.Control)
+}

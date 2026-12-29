@@ -1,0 +1,113 @@
+namespace vamp_calendar
+
+@derive(Copy, Eq)
+pub enum Status { Tentative, Confirmed, Cancelled }
+
+@derive(Copy, Eq)
+pub enum CalendarError { Empty, Uid, Sequence, TimeRange, Control, Url }
+
+pub struct Event {
+    pub uid: str
+    pub timestamp: std.time.Timestamp
+    pub starts_at: std.time.Timestamp
+    pub ends_at: std.time.Timestamp
+    pub summary: str
+    pub sequence: i32 = 0
+    pub status: Status = .Confirmed
+    pub description: str = ""
+    pub location: str = ""
+    pub url: str = ""
+}
+
+pub struct Options {
+    pub product: str = "-//Vampiric Web//Calendar//EN"
+    pub name: str = ""
+    pub time_zone: str = ""
+}
+
+priv fn utc(time: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(time), "%Y%m%dT%H%M%SZ")
+}
+
+/// Fold the whole property including the field name. A continuation's space
+/// consumes one of its 75 bytes. Never split a UTF-8 scalar.
+priv fn line(mut out: str, content: str) {
+    let start = 0u64
+    let width = 75u64
+    while content.len() - start > width {
+        let end = content.floor_char_boundary(start + width)
+        out.push(content[start..end])
+        out.push("\r\n ")
+        start = end
+        width = 74
+    }
+    out.push(content[start..content.len()])
+    out.push("\r\n")
+}
+
+priv fn text(mut out: str, name: str, value: str) fails { CalendarError } {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == 127 || (c < 32 && c != '\n' && c != '\r' && c != '\t') { fail .Control }
+    }
+    let escaped = value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+        .replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+    line(mut out, "$name:$escaped")
+}
+
+priv fn link(mut out: str, value: str) fails { CalendarError } {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c <= 32 || c == 127 || c == '\\' { fail .Url }
+    }
+    if !value.starts_with("https://") { fail .Url }
+    let url = std.url.parse(value) ?? fail CalendarError.Url
+    if !url.username().is_empty() || !url.password().is_empty() { fail .Url }
+    line(mut out, "URL:${url.href()}")
+}
+
+priv fn append_event(mut out: str, event: Event) fails { CalendarError } {
+    if event.sequence < 0 { fail .Sequence }
+    let start = utc(event.starts_at)
+    let end = utc(event.ends_at)
+    if event.starts_at >= event.ends_at || start == end { fail .TimeRange }
+    line(mut out, "BEGIN:VEVENT")
+    text(mut out, "UID", event.uid)?
+    line(mut out, "SEQUENCE:${event.sequence}")
+    line(mut out, "DTSTAMP:${utc(event.timestamp)}")
+    line(mut out, "DTSTART:$start")
+    line(mut out, "DTEND:$end")
+    text(mut out, "SUMMARY", event.summary)?
+    if !event.description.is_empty() { text(mut out, "DESCRIPTION", event.description)? }
+    if event.status != .Cancelled {
+        if !event.location.is_empty() { text(mut out, "LOCATION", event.location)? }
+        if !event.url.is_empty() { link(mut out, event.url)? }
+    }
+    match event.status {
+        .Tentative => line(mut out, "STATUS:TENTATIVE"),
+        .Confirmed => line(mut out, "STATUS:CONFIRMED"),
+        .Cancelled => {
+            line(mut out, "STATUS:CANCELLED")
+            line(mut out, "TRANSP:TRANSPARENT")
+        },
+    }
+    line(mut out, "END:VEVENT")
+}
+
+/// Export an authorized set of one-off events at UTC second precision. The
+/// caller owns visibility, stable UIDs and the revision sequence.
+pub fn export_calendar(events: [Event], options: Options = .{}) -> str fails { CalendarError } {
+    if events.is_empty() || options.product.trim().is_empty() { fail .Empty }
+    let out = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+    text(mut out, "PRODID", options.product)?
+    if !options.name.is_empty() { text(mut out, "X-WR-CALNAME", options.name)? }
+    if !options.time_zone.is_empty() { text(mut out, "X-WR-TIMEZONE", options.time_zone)? }
+    let seen = std.Set.new<str>()
+    for event in events {
+        if event.uid.trim().is_empty() || event.uid.contains("\r") || event.uid.contains("\n") { fail .Uid }
+        if !seen.insert(event.uid.clone()) { fail .Uid }
+        append_event(mut out, event)?
+    }
+    line(mut out, "END:VCALENDAR")
+    out
+}
