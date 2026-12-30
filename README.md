@@ -7,7 +7,7 @@ Export UTC bookings, tickets and member feeds from a Blood 0.0.24 application. T
 Run from a generated Vampiric app with Blood 0.0.24.
 
 ```sh
-blood pkg add github:maplepreneur/vamp_calendar@v0.0.1
+blood pkg add github:VampiricHQ/vamp_calendar@v0.0.1
 vamp check
 vamp test
 ```
