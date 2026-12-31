@@ -1,0 +1,5 @@
+namespace vamp_calendar.setup
+
+pub const SUMMARY: str = ""
+
+// Calendar feeds are rendered in memory.
